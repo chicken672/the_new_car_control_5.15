@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//d/study/stm32project/the_new_car_control_5.15/Core/Src/**)",
+      "Read(//d/study/stm32project/the_new_car_control_5.15/Core/Inc/**)",
+      "Bash(ls -la \"D:/study/stm32project/the_new_car_control_5.15/\" 2>&1 | head -30)",
+      "Read(//d/study/stm32project/the_new_car_control_5.15/**)",
+      "Bash(rm -rf \"D:/study/stm32project/the_new_car_control_5.15/\")",
+      "Read(//d/study/stm32project/**)"
+    ],
+    "additionalDirectories": [
+      "d:\\study\\stm32project\\the_new_car_control_5.15\\Core\\Inc",
+      "d:\\study\\stm32project\\the_new_car_control_5.15\\Core\\Src"
+    ]
+  }
+}
