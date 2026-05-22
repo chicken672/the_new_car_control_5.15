@@ -26,6 +26,17 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef struct
+{
+  int32_t kp;
+  int32_t ki;
+  int32_t kd;
+  int32_t integral;
+  int32_t last_error;
+  int32_t integral_max;
+  int32_t output_max;
+  uint8_t initialized;
+} PID_Controller;
 
 /* USER CODE END PTD */
 
@@ -49,16 +60,24 @@ TIM_HandleTypeDef htim4;
    先跑起来再微调:车太快→把 PWM_BASE 调小;转弯不够灵敏→把内轮 PWM 调小。 */
 #define PWM_PERIOD       3599U
 #define PWM_BASE         1700U   /* 直行/外轮 PWM(~47% 占空比) */
-#define PWM_FINE_TURN    1350U   /* 内轮 - 轻微偏差(差速 350) */
-#define PWM_TURN         1000U   /* 内轮 - 一般转弯(差速 700) */
-#define PWM_SLOW          620U   /* 内轮 - 大角度转弯(差速 1080) */
-#define PWM_TURN_MIN      250U   /* 内轮 - 最外侧探头急转 */
 #define MOTOR_BOOT_TEST_MS  5000U /* 临时直走测试:测完可改回 300U */
 #define LEFT_ENCODER_TIMER   (&htim2) /* E2A-PA15,E2B-PB3 */
 #define RIGHT_ENCODER_TIMER  (&htim1) /* E1A-PA8,E1B-PA9 */
 #define ENCODER_SAMPLE_MS    20U
-#define ENCODER_BALANCE_DIV  100L
-#define ENCODER_BALANCE_MAX  300L
+#define PID_SCALE            100L
+#define LINE_ERROR_SCALE     100L
+#define LINE_KP              155L
+#define LINE_KI                0L
+#define LINE_KD               60L
+#define LINE_INTEGRAL_MAX   2000L
+#define LINE_OUTPUT_MAX     1300L
+#define LINE_LOST_RECOVER_MS  500U
+#define LINE_LOST_ERROR      (7L * LINE_ERROR_SCALE)
+#define ENCODER_KP             1L
+#define ENCODER_KI             0L
+#define ENCODER_KD             0L
+#define ENCODER_INTEGRAL_MAX 200000L
+#define ENCODER_BALANCE_MAX   300L
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -91,6 +110,84 @@ static uint16_t last_left_encoder_count = 0U;
 static uint16_t last_right_encoder_count = 0U;
 static uint32_t last_encoder_sample_tick = 0U;
 static int32_t encoder_balance_correction = 0;
+static int8_t line_last_direction = 0;
+static uint32_t line_lost_start_tick = 0U;
+static uint8_t line_lost_active = 0U;
+static uint8_t line_lost_timeout = 0U;
+static PID_Controller line_pid = {
+  LINE_KP, LINE_KI, LINE_KD,
+  0, 0,
+  LINE_INTEGRAL_MAX,
+  LINE_OUTPUT_MAX,
+  0U
+};
+static PID_Controller encoder_pid = {
+  ENCODER_KP, ENCODER_KI, ENCODER_KD,
+  0, 0,
+  ENCODER_INTEGRAL_MAX,
+  ENCODER_BALANCE_MAX,
+  0U
+};
+
+static int32_t Clamp_Int32(int32_t value, int32_t min_value, int32_t max_value)
+{
+  if (value < min_value)
+  {
+    return min_value;
+  }
+  if (value > max_value)
+  {
+    return max_value;
+  }
+  return value;
+}
+
+static void PID_Reset(PID_Controller *pid)
+{
+  pid->integral = 0;
+  pid->last_error = 0;
+  pid->initialized = 0U;
+}
+
+static int32_t PID_Update(PID_Controller *pid, int32_t error)
+{
+  /* derivative 是 D 项使用的“误差变化量”: 本次误差 - 上次误差。 */
+  int32_t derivative = 0;
+  int32_t output;
+
+  /* 第一次运行时还没有上一次误差,所以先不计算 D 项,避免启动瞬间突变。 */
+  if (pid->initialized != 0U)
+  {
+    derivative = error - pid->last_error;
+  }
+  else
+  {
+    pid->initialized = 1U;
+  }
+
+  /* 保存本次误差,给下一次调用计算 derivative 使用。 */
+  pid->last_error = error;
+
+  /* integral 是 I 项使用的“累计误差”,用于修正长期偏差。
+     这里做积分限幅,防止误差长时间累加后导致输出突然过大。 */
+  pid->integral = Clamp_Int32(pid->integral + error,
+                              -pid->integral_max,
+                              pid->integral_max);
+
+  /* 固定点 PID:
+     P = kp * 当前误差, I = ki * 累计误差, D = kd * 误差变化量。
+     PID_SCALE 用来表示小数系数,例如 kp=140 且 PID_SCALE=100,等价于 Kp=1.40。 */
+  output = (pid->kp * error + pid->ki * pid->integral + pid->kd * derivative) / PID_SCALE;
+
+  /* 输出限幅,防止 PID 一次给出过大的 PWM 修正量。 */
+  return Clamp_Int32(output, -pid->output_max, pid->output_max);
+}
+
+static void Control_ResetAll(void)
+{
+  PID_Reset(&line_pid);
+  PID_Reset(&encoder_pid);
+}
 
 /* 读取编码器当前计数。 */
 static uint16_t Encoder_GetCount(TIM_HandleTypeDef *htim)
@@ -199,6 +296,7 @@ void Motor_ClosedLoopReset(void)
   __HAL_TIM_SET_COUNTER(RIGHT_ENCODER_TIMER, 0);
   motor_closed_loop_initialized = 0U;
   encoder_balance_correction = 0;
+  Control_ResetAll();
 }
 
 /* 按目标 PWM 比例平衡左右轮速度。 */
@@ -227,18 +325,7 @@ void Drive_ForwardClosedLoop(uint16_t left_target, uint16_t right_target)
 
     /* 本次采样完成,下次从当前时间重新计 20ms。 */
     last_encoder_sample_tick = now_tick;
-    /* 除数越小修正越猛,除数越大修正越柔。 */
-    encoder_balance_correction = speed_error / ENCODER_BALANCE_DIV;
-
-    /* 限幅避免一次修正过大导致车抖动。 */
-    if (encoder_balance_correction > ENCODER_BALANCE_MAX)
-    {
-      encoder_balance_correction = ENCODER_BALANCE_MAX;
-    }
-    else if (encoder_balance_correction < -ENCODER_BALANCE_MAX)
-    {
-      encoder_balance_correction = -ENCODER_BALANCE_MAX;
-    }
+    encoder_balance_correction = PID_Update(&encoder_pid, speed_error);
   }
 
   /* 左快则减左加右;右快则加左减右。 */
@@ -252,45 +339,111 @@ uint8_t Read_IRSensors(void)
   return (uint8_t)(GPIOA->IDR & 0x00FFU);
 }
 
+static uint8_t Line_CalculateError(uint8_t sensors, int32_t *line_error)
+{
+  int32_t weighted_sum = 0;
+  int32_t active_count = 0;
+
+  if (sensors & 0x80U) { weighted_sum -= 7; active_count++; }
+  if (sensors & 0x40U) { weighted_sum -= 5; active_count++; }
+  if (sensors & 0x20U) { weighted_sum -= 3; active_count++; }
+  if (sensors & 0x10U) { weighted_sum -= 1; active_count++; }
+  if (sensors & 0x08U) { weighted_sum += 1; active_count++; }
+  if (sensors & 0x04U) { weighted_sum += 3; active_count++; }
+  if (sensors & 0x02U) { weighted_sum += 5; active_count++; }
+  if (sensors & 0x01U) { weighted_sum += 7; active_count++; }
+
+  if (active_count == 0)
+  {
+    return 0U;
+  }
+
+  *line_error = (weighted_sum * LINE_ERROR_SCALE) / active_count;
+  return 1U;
+}
+
+static void Line_ResetLostState(void)
+{
+  line_lost_active = 0U;
+  line_lost_timeout = 0U;
+}
+
+static void Line_UpdateLastDirection(int32_t line_error)
+{
+  if (line_error < 0)
+  {
+    line_last_direction = -1;
+  }
+  else if (line_error > 0)
+  {
+    line_last_direction = 1;
+  }
+}
+
+static uint8_t Line_RecoverWhenLost(void)
+{
+  int32_t lost_error;
+  int32_t turn_pwm;
+  uint16_t left_pwm;
+  uint16_t right_pwm;
+  uint32_t now_tick;
+
+  if (line_last_direction == 0)
+  {
+    return 0U;
+  }
+
+  now_tick = HAL_GetTick();
+  if (line_lost_active == 0U)
+  {
+    line_lost_start_tick = now_tick;
+    line_lost_active = 1U;
+  }
+
+  if ((now_tick - line_lost_start_tick) >= LINE_LOST_RECOVER_MS)
+  {
+    line_lost_active = 0U;
+    line_lost_timeout = 1U;
+    return 0U;
+  }
+
+  lost_error = (line_last_direction > 0) ? LINE_LOST_ERROR : -LINE_LOST_ERROR;
+  turn_pwm = PID_Update(&line_pid, lost_error);
+  left_pwm = Clamp_PWM((int32_t)PWM_BASE + turn_pwm);
+  right_pwm = Clamp_PWM((int32_t)PWM_BASE - turn_pwm);
+  Drive_ForwardClosedLoop(left_pwm, right_pwm);
+  return 1U;
+}
+
 /* 根据黑线位置选择差速转向。 */
 void Line_Follow(void)
 {
   uint8_t sensors = Read_IRSensors();
-  int8_t position;
+  int32_t line_error;
+  int32_t turn_pwm;
 
   /* 没检测到黑线就停车。 */
-  if (sensors == 0x00U)
+  if (Line_CalculateError(sensors, &line_error) == 0U)
   {
+    if ((line_lost_timeout == 0U) && (Line_RecoverWhenLost() != 0U))
+    {
+      return;
+    }
+
     Car_Stop();
     return;
   }
 
-  /* 左侧传感器为负,右侧传感器为正。 */
-  position = 0;
-  /* 越靠外侧权重越大,多个探头同时检测到会自动求和。 */
-  if (sensors & 0x80U) position -= 7;
-  if (sensors & 0x40U) position -= 5;
-  if (sensors & 0x20U) position -= 3;
-  if (sensors & 0x10U) position -= 1;
-  if (sensors & 0x08U) position += 1;
-  if (sensors & 0x04U) position += 3;
-  if (sensors & 0x02U) position += 5;
-  if (sensors & 0x01U) position += 7;
+  Line_ResetLostState();
+  Line_UpdateLastDirection(line_error);
 
   uint16_t left_pwm;
   uint16_t right_pwm;
 
-  /* 偏差越大,内轮 PWM 越低。 */
-  /* position 为负说明线在左侧,减左轮;为正说明线在右侧,减右轮。 */
-  if (position <= -12)      { left_pwm = PWM_TURN_MIN;  right_pwm = PWM_BASE;      }
-  else if (position <= -7)  { left_pwm = PWM_SLOW;      right_pwm = PWM_BASE;      }
-  else if (position <= -3)  { left_pwm = PWM_TURN;      right_pwm = PWM_BASE;      }
-  else if (position <= -1)  { left_pwm = PWM_FINE_TURN; right_pwm = PWM_BASE;      }
-  else if (position >=  12) { left_pwm = PWM_BASE;      right_pwm = PWM_TURN_MIN;  }
-  else if (position >=   7) { left_pwm = PWM_BASE;      right_pwm = PWM_SLOW;      }
-  else if (position >=   3) { left_pwm = PWM_BASE;      right_pwm = PWM_TURN;      }
-  else if (position >=   1) { left_pwm = PWM_BASE;      right_pwm = PWM_FINE_TURN; }
-  else                      { left_pwm = PWM_BASE;      right_pwm = PWM_BASE;      }
+  /* line_error 为负说明线在左侧,降低左轮目标;为正说明线在右侧,降低右轮目标。 */
+  turn_pwm = PID_Update(&line_pid, line_error);
+  left_pwm = Clamp_PWM((int32_t)PWM_BASE + turn_pwm);
+  right_pwm = Clamp_PWM((int32_t)PWM_BASE - turn_pwm);
 
   Drive_ForwardClosedLoop(left_pwm, right_pwm);
 }
