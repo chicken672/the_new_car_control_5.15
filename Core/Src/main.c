@@ -21,6 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "encoder_turns.h"
+#include "justfloat_uart.h"
 
 /* USER CODE END Includes */
 
@@ -55,14 +57,16 @@ TIM_HandleTypeDef htim1;
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim4;
 
+UART_HandleTypeDef huart3;
+
 /* USER CODE BEGIN PV */
-/* 开环 PWM 控制。PWM_PERIOD=3599,以下值就是占空比刻度。
-   先跑起来再微调:车太快→把 PWM_BASE 调小;转弯不够灵敏→把内轮 PWM 调小。 */
+/* �?�? PWM 控制。PWM_PERIOD=3599,以下值就是占空比刻度�?
+   先跑起来再微�?:车太快→�? PWM_BASE 调小;转弯不够灵敏→把内轮 PWM 调小�? */
 #define PWM_PERIOD       3599U
 #define PWM_BASE         1500U   /* Straight-line PWM. Lower it if the car is still too fast. */
 #define LINE_CURVE_SLOWDOWN_MAX 500L
 #define LINE_CURVE_SLOWDOWN_GAIN 70L
-#define MOTOR_BOOT_TEST_MS  5000U /* 临时直走测试:测完可改回 300U */
+#define MOTOR_BOOT_TEST_MS  500U /* 临时直走测试:测完可改�? 300U */
 #define LEFT_ENCODER_TIMER   (&htim2) /* E2A-PA15,E2B-PB3 */
 #define RIGHT_ENCODER_TIMER  (&htim1) /* E1A-PA8,E1B-PA9 */
 #define ENCODER_SAMPLE_MS    20U
@@ -80,6 +84,7 @@ TIM_HandleTypeDef htim4;
 #define ENCODER_KD             0L
 #define ENCODER_INTEGRAL_MAX 200000L
 #define ENCODER_BALANCE_MAX   300L
+#define ENCODER_COUNTS_PER_REV 1560.0f
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -88,6 +93,7 @@ static void MX_GPIO_Init(void);
 static void MX_TIM4_Init(void);
 static void MX_TIM1_Init(void);
 static void MX_TIM2_Init(void);
+static void MX_USART3_UART_Init(void);
 /* USER CODE BEGIN PFP */
 void Left_Forward(uint16_t pwm_val);
 void Left_Backward(uint16_t pwm_val);
@@ -106,7 +112,7 @@ uint8_t Read_IRSensors(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-/* 闭环控制的上一次采样状态。 */
+/* 闭环控制的上�?次采样状态�?? */
 static uint8_t motor_closed_loop_initialized = 0U;
 static uint16_t last_left_encoder_count = 0U;
 static uint16_t last_right_encoder_count = 0U;
@@ -116,6 +122,8 @@ static int8_t line_last_direction = 0;
 static uint32_t line_lost_start_tick = 0U;
 static uint8_t line_lost_active = 0U;
 static uint8_t line_lost_timeout = 0U;
+static EncoderTurns telemetry_left_encoder;
+static EncoderTurns telemetry_right_encoder;
 static PID_Controller line_pid = {
   LINE_KP, LINE_KI, LINE_KD,
   0, 0,
@@ -153,11 +161,11 @@ static void PID_Reset(PID_Controller *pid)
 
 static int32_t PID_Update(PID_Controller *pid, int32_t error)
 {
-  /* derivative 是 D 项使用的“误差变化量”: 本次误差 - 上次误差。 */
+  /* derivative �? D 项使用的“误差变化量�?: 本次误差 - 上次误差�? */
   int32_t derivative = 0;
   int32_t output;
 
-  /* 第一次运行时还没有上一次误差,所以先不计算 D 项,避免启动瞬间突变。 */
+  /* 第一次运行时还没有上�?次误�?,�?以先不计�? D �?,避免启动瞬间突变�? */
   if (pid->initialized != 0U)
   {
     derivative = error - pid->last_error;
@@ -167,21 +175,21 @@ static int32_t PID_Update(PID_Controller *pid, int32_t error)
     pid->initialized = 1U;
   }
 
-  /* 保存本次误差,给下一次调用计算 derivative 使用。 */
+  /* 保存本次误差,给下�?次调用计�? derivative 使用�? */
   pid->last_error = error;
 
-  /* integral 是 I 项使用的“累计误差”,用于修正长期偏差。
-     这里做积分限幅,防止误差长时间累加后导致输出突然过大。 */
+  /* integral �? I 项使用的“累计误差�??,用于修正长期偏差�?
+     这里做积分限�?,防止误差长时间累加后导致输出突然过大�? */
   pid->integral = Clamp_Int32(pid->integral + error,
                               -pid->integral_max,
                               pid->integral_max);
 
-  /* 固定点 PID:
-     P = kp * 当前误差, I = ki * 累计误差, D = kd * 误差变化量。
-     PID_SCALE 用来表示小数系数,例如 kp=140 且 PID_SCALE=100,等价于 Kp=1.40。 */
+  /* 固定�? PID:
+     P = kp * 当前误差, I = ki * 累计误差, D = kd * 误差变化量�??
+     PID_SCALE 用来表示小数系数,例如 kp=140 �? PID_SCALE=100,等价�? Kp=1.40�? */
   output = (pid->kp * error + pid->ki * pid->integral + pid->kd * derivative) / PID_SCALE;
 
-  /* 输出限幅,防止 PID 一次给出过大的 PWM 修正量。 */
+  /* 输出限幅,防止 PID �?次给出过大的 PWM 修正量�?? */
   return Clamp_Int32(output, -pid->output_max, pid->output_max);
 }
 
@@ -191,13 +199,13 @@ static void Control_ResetAll(void)
   PID_Reset(&encoder_pid);
 }
 
-/* 读取编码器当前计数。 */
+/* 读取编码器当前计数�?? */
 static uint16_t Encoder_GetCount(TIM_HandleTypeDef *htim)
 {
   return (uint16_t)__HAL_TIM_GET_COUNTER(htim);
 }
 
-/* 计算本周期编码器脉冲变化量。 */
+/* 计算本周期编码器脉冲变化量�?? */
 static int32_t Encoder_ReadAbsDelta(TIM_HandleTypeDef *htim, uint16_t *last_count)
 {
   uint16_t now = Encoder_GetCount(htim);
@@ -207,7 +215,7 @@ static int32_t Encoder_ReadAbsDelta(TIM_HandleTypeDef *htim, uint16_t *last_coun
   return (delta < 0) ? -(int32_t)delta : (int32_t)delta;
 }
 
-/* 限制 PWM 不超过定时器范围。 */
+/* 限制 PWM 不超过定时器范围�? */
 static uint16_t Clamp_PWM(int32_t pwm_val)
 {
   if (pwm_val < 0)
@@ -249,49 +257,49 @@ static void Line_MixPWM(int32_t line_error, int32_t turn_pwm, uint16_t *left_pwm
   }
 }
 
-/* 左轮正转。 */
+/* 左轮正转�? */
 void Left_Forward(uint16_t pwm_val)
 {
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, pwm_val);
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_2, 0);
 }
 
-/* 左轮反转。 */
+/* 左轮反转�? */
 void Left_Backward(uint16_t pwm_val)
 {
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, 0);
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_2, pwm_val);
 }
 
-/* 左轮停止。 */
+/* 左轮停止�? */
 void Left_Stop(void)
 {
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, 0);
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_2, 0);
 }
 
-/* 右轮正转。 */
+/* 右轮正转�? */
 void Right_Forward(uint16_t pwm_val)
 {
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0);
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_4, pwm_val);
 }
 
-/* 右轮反转。 */
+/* 右轮反转�? */
 void Right_Backward(uint16_t pwm_val)
 {
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, pwm_val);
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_4, 0);
 }
 
-/* 右轮停止。 */
+/* 右轮停止�? */
 void Right_Stop(void)
 {
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0);
   __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_4, 0);
 }
 
-/* 整车停止并清空闭环状态。 */
+/* 整车停止并清空闭环状态�?? */
 void Car_Stop(void)
 {
   Left_Stop();
@@ -299,13 +307,13 @@ void Car_Stop(void)
   Motor_ClosedLoopReset();
 }
 
-/* 直行也走编码器闭环。 */
+/* 直行也走编码器闭环�?? */
 void Car_Forward(void)
 {
   Drive_ForwardClosedLoop(PWM_BASE, PWM_BASE);
 }
 
-/* 上电后临时直走测试。 */
+/* 上电后临时直走测试�?? */
 void Motor_BootTest(void)
 {
   uint32_t start_tick = HAL_GetTick();
@@ -319,7 +327,7 @@ void Motor_BootTest(void)
   HAL_Delay(200);
 }
 
-/* 清零编码器和闭环修正量。 */
+/* 清零编码器和闭环修正量�?? */
 void Motor_ClosedLoopReset(void)
 {
   __HAL_TIM_SET_COUNTER(LEFT_ENCODER_TIMER, 0);
@@ -329,14 +337,14 @@ void Motor_ClosedLoopReset(void)
   Control_ResetAll();
 }
 
-/* 按目标 PWM 比例平衡左右轮速度。 */
+/* 按目�? PWM 比例平衡左右轮�?�度�? */
 void Drive_ForwardClosedLoop(uint16_t left_target, uint16_t right_target)
 {
   uint32_t now_tick = HAL_GetTick();
 
   if (motor_closed_loop_initialized == 0U)
   {
-    /* 第一次进入闭环时只记录基准,不立刻修正。 */
+    /* 第一次进入闭环时只记录基�?,不立刻修正�?? */
     last_left_encoder_count = Encoder_GetCount(LEFT_ENCODER_TIMER);
     last_right_encoder_count = Encoder_GetCount(RIGHT_ENCODER_TIMER);
     last_encoder_sample_tick = now_tick;
@@ -346,24 +354,24 @@ void Drive_ForwardClosedLoop(uint16_t left_target, uint16_t right_target)
 
   if ((now_tick - last_encoder_sample_tick) >= ENCODER_SAMPLE_MS)
   {
-    /* 每 20ms 统计一次左右轮脉冲数,脉冲越多表示轮子越快。 */
+    /* �? 20ms 统计�?次左右轮脉冲�?,脉冲越多表示轮子越快�? */
     int32_t left_delta = Encoder_ReadAbsDelta(LEFT_ENCODER_TIMER, &last_left_encoder_count);
     int32_t right_delta = Encoder_ReadAbsDelta(RIGHT_ENCODER_TIMER, &last_right_encoder_count);
-    /* 按目标 PWM 比例比较速度,这样转弯时也能按目标差速闭环。 */
-    /* 正值:左轮偏快;负值:右轮偏快。 */
+    /* 按目�? PWM 比例比较速度,这样转弯时也能按目标差�?�闭环�?? */
+    /* 正�??:左轮偏快;负�??:右轮偏快�? */
     int32_t speed_error = left_delta * (int32_t)right_target - right_delta * (int32_t)left_target;
 
-    /* 本次采样完成,下次从当前时间重新计 20ms。 */
+    /* 本次采样完成,下次从当前时间重新计 20ms�? */
     last_encoder_sample_tick = now_tick;
     encoder_balance_correction = PID_Update(&encoder_pid, speed_error);
   }
 
-  /* 左快则减左加右;右快则加左减右。 */
+  /* 左快则减左加�?;右快则加左减右�?? */
   Left_Forward(Clamp_PWM((int32_t)left_target - encoder_balance_correction));
   Right_Forward(Clamp_PWM((int32_t)right_target + encoder_balance_correction));
 }
 
-/* 读取 8 路灰度/红外循迹输入。 */
+/* 读取 8 路灰�?/红外循迹输入�? */
 uint8_t Read_IRSensors(void)
 {
   return (uint8_t)(GPIOA->IDR & 0x00FFU);
@@ -444,14 +452,14 @@ static uint8_t Line_RecoverWhenLost(void)
   return 1U;
 }
 
-/* 根据黑线位置选择差速转向。 */
+/* 根据黑线位置选择差�?�转向�?? */
 void Line_Follow(void)
 {
   uint8_t sensors = Read_IRSensors();
   int32_t line_error;
   int32_t turn_pwm;
 
-  /* 没检测到黑线就停车。 */
+  /* 没检测到黑线就停车�?? */
   if (Line_CalculateError(sensors, &line_error) == 0U)
   {
     if ((line_lost_timeout == 0U) && (Line_RecoverWhenLost() != 0U))
@@ -469,7 +477,7 @@ void Line_Follow(void)
   uint16_t left_pwm;
   uint16_t right_pwm;
 
-  /* line_error 为负说明线在左侧,降低左轮目标;为正说明线在右侧,降低右轮目标。 */
+  /* line_error 为负说明线在左侧,降低左轮目标;为正说明线在右侧,降低右轮目标�? */
   turn_pwm = PID_Update(&line_pid, line_error);
   Line_MixPWM(line_error, turn_pwm, &left_pwm, &right_pwm);
 
@@ -509,17 +517,22 @@ int main(void)
   MX_TIM4_Init();
   MX_TIM1_Init();
   MX_TIM2_Init();
+  MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* 启动四路电机 PWM。 */
+  /* 启动四路电机 PWM�? */
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3);
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_4);
-  /* 启动左右轮编码器计数。 */
+  /* 启动左右轮编码器计数�? */
   HAL_TIM_Encoder_Start(&htim1, TIM_CHANNEL_ALL);
   HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
   Motor_ClosedLoopReset();
   Motor_BootTest();
+
+  uint8_t telemetry_divider = 0U;
+  EncoderTurns_Init(&telemetry_left_encoder, LEFT_ENCODER_TIMER, ENCODER_COUNTS_PER_REV);
+  EncoderTurns_Init(&telemetry_right_encoder, RIGHT_ENCODER_TIMER, ENCODER_COUNTS_PER_REV);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -529,9 +542,20 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* 主循环持续循迹。 */
+    /* 主循环持续循迹�?? */
     Line_Follow();
     HAL_Delay(2);
+    telemetry_divider++;
+    if(telemetry_divider >= 100U)
+    {
+      float left_turns = EncoderTurns_Update(&telemetry_left_encoder);
+      float right_turns = -EncoderTurns_Update(&telemetry_right_encoder);
+      telemetry_divider = 0U;
+      JustFloat_Send2(&huart3,
+                      left_turns,
+                      right_turns,
+                      10U);
+    }
   }
   /* USER CODE END 3 */
 }
@@ -729,6 +753,39 @@ static void MX_TIM4_Init(void)
 
   /* USER CODE END TIM4_Init 2 */
   HAL_TIM_MspPostInit(&htim4);
+
+}
+
+/**
+  * @brief USART3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART3_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART3_Init 0 */
+
+  /* USER CODE END USART3_Init 0 */
+
+  /* USER CODE BEGIN USART3_Init 1 */
+
+  /* USER CODE END USART3_Init 1 */
+  huart3.Instance = USART3;
+  huart3.Init.BaudRate = 115200;
+  huart3.Init.WordLength = UART_WORDLENGTH_8B;
+  huart3.Init.StopBits = UART_STOPBITS_1;
+  huart3.Init.Parity = UART_PARITY_NONE;
+  huart3.Init.Mode = UART_MODE_TX_RX;
+  huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART3_Init 2 */
+
+  /* USER CODE END USART3_Init 2 */
 
 }
 
