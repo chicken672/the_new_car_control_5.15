@@ -59,7 +59,9 @@ TIM_HandleTypeDef htim4;
 /* 开环 PWM 控制。PWM_PERIOD=3599,以下值就是占空比刻度。
    先跑起来再微调:车太快→把 PWM_BASE 调小;转弯不够灵敏→把内轮 PWM 调小。 */
 #define PWM_PERIOD       3599U
-#define PWM_BASE         1700U   /* 直行/外轮 PWM(~47% 占空比) */
+#define PWM_BASE         1500U   /* Straight-line PWM. Lower it if the car is still too fast. */
+#define LINE_CURVE_SLOWDOWN_MAX 500L
+#define LINE_CURVE_SLOWDOWN_GAIN 70L
 #define MOTOR_BOOT_TEST_MS  5000U /* 临时直走测试:测完可改回 300U */
 #define LEFT_ENCODER_TIMER   (&htim2) /* E2A-PA15,E2B-PB3 */
 #define RIGHT_ENCODER_TIMER  (&htim1) /* E1A-PA8,E1B-PA9 */
@@ -217,6 +219,34 @@ static uint16_t Clamp_PWM(int32_t pwm_val)
     return PWM_PERIOD;
   }
   return (uint16_t)pwm_val;
+}
+
+static int32_t Abs_Int32(int32_t value)
+{
+  return (value < 0) ? -value : value;
+}
+
+static void Line_MixPWM(int32_t line_error, int32_t turn_pwm, uint16_t *left_pwm, uint16_t *right_pwm)
+{
+  int32_t curve_slowdown = (Abs_Int32(line_error) * LINE_CURVE_SLOWDOWN_GAIN) / LINE_ERROR_SCALE;
+  int32_t curve_base = (int32_t)PWM_BASE - Clamp_Int32(curve_slowdown, 0, LINE_CURVE_SLOWDOWN_MAX);
+  int32_t inner_slowdown = Abs_Int32(turn_pwm);
+
+  if (turn_pwm < 0)
+  {
+    *left_pwm = Clamp_PWM(curve_base - inner_slowdown);
+    *right_pwm = Clamp_PWM(curve_base);
+  }
+  else if (turn_pwm > 0)
+  {
+    *left_pwm = Clamp_PWM(curve_base);
+    *right_pwm = Clamp_PWM(curve_base - inner_slowdown);
+  }
+  else
+  {
+    *left_pwm = Clamp_PWM(curve_base);
+    *right_pwm = Clamp_PWM(curve_base);
+  }
 }
 
 /* 左轮正转。 */
@@ -409,8 +439,7 @@ static uint8_t Line_RecoverWhenLost(void)
 
   lost_error = (line_last_direction > 0) ? LINE_LOST_ERROR : -LINE_LOST_ERROR;
   turn_pwm = PID_Update(&line_pid, lost_error);
-  left_pwm = Clamp_PWM((int32_t)PWM_BASE + turn_pwm);
-  right_pwm = Clamp_PWM((int32_t)PWM_BASE - turn_pwm);
+  Line_MixPWM(lost_error, turn_pwm, &left_pwm, &right_pwm);
   Drive_ForwardClosedLoop(left_pwm, right_pwm);
   return 1U;
 }
@@ -442,8 +471,7 @@ void Line_Follow(void)
 
   /* line_error 为负说明线在左侧,降低左轮目标;为正说明线在右侧,降低右轮目标。 */
   turn_pwm = PID_Update(&line_pid, line_error);
-  left_pwm = Clamp_PWM((int32_t)PWM_BASE + turn_pwm);
-  right_pwm = Clamp_PWM((int32_t)PWM_BASE - turn_pwm);
+  Line_MixPWM(line_error, turn_pwm, &left_pwm, &right_pwm);
 
   Drive_ForwardClosedLoop(left_pwm, right_pwm);
 }
